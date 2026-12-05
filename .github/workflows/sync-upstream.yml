@@ -1,0 +1,115 @@
+name: Sync Upstream & Package
+
+# Periodically merges upstream pingdotgg/t3code (main) into this fork and,
+# whenever new upstream commits arrive, automatically triggers Custom Desktop
+# Release to build and publish updated installers.
+
+on:
+  schedule:
+    # Daily at 22:17 UTC (06:17 Beijing time).
+    - cron: "17 22 * * *"
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: "Package even if upstream has no new commits"
+        required: false
+        default: false
+        type: boolean
+      platforms:
+        description: "Target platforms to package"
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - win-x64
+          - mac-arm64
+          - linux-x64
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    name: Sync from upstream (pingdotgg/t3code)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      updated: ${{ steps.merge.outputs.updated }}
+      sha: ${{ steps.merge.outputs.sha }}
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_UPSTREAM_TOKEN || github.token }}
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Fetch and merge upstream/main
+        id: merge
+        shell: bash
+        env:
+          HAS_WORKFLOW_TOKEN: ${{ secrets.SYNC_UPSTREAM_TOKEN != '' }}
+          UPSTREAM_URL: https://github.com/pingdotgg/t3code.git
+          UPSTREAM_BRANCH: main
+        run: |
+          set -euo pipefail
+
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+
+          if git merge-base --is-ancestor "upstream/$UPSTREAM_BRANCH" HEAD; then
+            echo "Already up to date with upstream/$UPSTREAM_BRANCH."
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          upstream_sha="$(git rev-parse --short "upstream/$UPSTREAM_BRANCH")"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if ! git merge --no-commit --no-ff "upstream/$UPSTREAM_BRANCH"; then
+            echo "::error::Merge conflict while syncing upstream/$UPSTREAM_BRANCH ($upstream_sha). Resolve locally and push to main."
+            echo "Conflicting files:"
+            git diff --name-only --diff-filter=U || true
+            git merge --abort || true
+            exit 1
+          fi
+
+          # Default GITHUB_TOKEN cannot push changes under .github/workflows/.
+          # Keep the fork's existing workflows unless SYNC_UPSTREAM_TOKEN (PAT
+          # with `workflow` scope) is configured.
+          if [[ "$HAS_WORKFLOW_TOKEN" != "true" ]] && ! git diff --cached --quiet -- .github/workflows; then
+            echo "Preserving fork .github/workflows/ (set SYNC_UPSTREAM_TOKEN secret to also sync upstream workflows)."
+            git rm -rf --ignore-unmatch .github/workflows >/dev/null
+            git checkout HEAD -- .github/workflows
+          fi
+
+          git commit -m "chore: sync upstream pingdotgg/t3code@${upstream_sha}"
+          git push origin HEAD:main
+
+          new_sha="$(git rev-parse HEAD)"
+          echo "Synced upstream/$UPSTREAM_BRANCH ($upstream_sha) -> $new_sha"
+          echo "updated=true" >> "$GITHUB_OUTPUT"
+          echo "sha=$new_sha" >> "$GITHUB_OUTPUT"
+
+  package:
+    name: Build & Publish Desktop Release
+    needs: [sync]
+    if: ${{ !failure() && !cancelled() && (needs.sync.outputs.updated == 'true' || inputs.force_build == true) }}
+    uses: ./.github/workflows/custom-release.yml
+    secrets: inherit
+    with:
+      ref: ${{ needs.sync.outputs.sha }}
+      platforms: ${{ inputs.platforms || 'all' }}
+      create_release: true
+      prerelease: true

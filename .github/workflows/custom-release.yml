@@ -10,6 +10,33 @@ on:
   push:
     tags:
       - "v*"
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref or SHA to build (defaults to triggering commit)"
+        required: false
+        default: ""
+        type: string
+      version:
+        description: "Build version (e.g. 0.1.14 or 0.1.14-custom.1). Leave empty to auto-generate."
+        required: false
+        default: ""
+        type: string
+      platforms:
+        description: "Target platforms to package (all, win-x64, mac-arm64, linux-x64)"
+        required: false
+        default: all
+        type: string
+      create_release:
+        description: "Publish installers to GitHub Releases"
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: "Mark GitHub Release as prerelease"
+        required: false
+        default: false
+        type: boolean
   workflow_dispatch:
     inputs:
       version:
@@ -51,6 +78,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
+      sha: ${{ steps.meta.outputs.sha }}
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       should_release: ${{ steps.meta.outputs.should_release }}
@@ -68,6 +96,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          ref: ${{ inputs.ref || github.sha }}
           sparse-checkout: |
             /*
             !/.repos/
@@ -125,6 +154,7 @@ jobs:
           fi
 
           {
+            echo "sha=$(git rev-parse HEAD)"
             echo "version=$version"
             echo "tag=$tag"
             echo "should_release=$should_release"
@@ -182,6 +212,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          ref: ${{ needs.prepare.outputs.sha }}
           sparse-checkout: |
             /*
             !/.repos/
@@ -310,6 +341,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ needs.prepare.outputs.sha }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
@@ -324,7 +356,7 @@ jobs:
               release create "$TAG"
               release-assets/*
               --repo "$GITHUB_REPOSITORY"
-              --target "$GITHUB_SHA"
+              --target "$TARGET_SHA"
               --title "T3 Code v${VERSION}"
               --generate-notes
             )
