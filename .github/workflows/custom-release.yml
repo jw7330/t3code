@@ -206,8 +206,8 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.sha }}
           sparse-checkout: |
-            .cargo/
-            native/resource-monitor/
+            /*
+            !/.repos/
           sparse-checkout-cone-mode: false
 
       - name: Cache resource monitor
