@@ -112,4 +112,4 @@ jobs:
       ref: ${{ needs.sync.outputs.sha }}
       platforms: ${{ inputs.platforms || 'all' }}
       create_release: true
-      prerelease: true
+      prerelease: false

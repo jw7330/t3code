@@ -60,7 +60,7 @@ on:
         default: false
         type: boolean
       prerelease:
-        description: "Mark GitHub Release as prerelease (auto-enabled when version contains '-')"
+        description: "Mark GitHub Release as prerelease (auto-enabled for -nightly.* versions)"
         required: false
         default: false
         type: boolean
@@ -134,7 +134,7 @@ jobs:
             exit 1
           fi
 
-          if [[ "${INPUT_PRERELEASE:-false}" == "true" || "$version" == *-* ]]; then
+          if [[ "${INPUT_PRERELEASE:-false}" == "true" || "$version" =~ -nightly\.[0-9]{8}\.[0-9]+$ ]]; then
             is_prerelease="true"
           else
             is_prerelease="false"
@@ -299,14 +299,15 @@ jobs:
             --skip-build \
             --verbose
 
-      - name: Collect installers
+      - name: Collect installers and updater metadata
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p release-publish
           shopt -s nullglob
-          for pattern in "release/*.exe" "release/*.dmg" "release/*.AppImage" "release/*.zip" "release/*.deb"; do
+          for pattern in "release/*.exe" "release/*.dmg" "release/*.AppImage" "release/*.zip" "release/*.deb" "release/*.blockmap" "release/*.yml"; do
             for file in $pattern; do
+              [[ "$(basename "$file")" == "builder-debug.yml" ]] && continue
               cp "$file" release-publish/
             done
           done
