@@ -119,6 +119,27 @@ it.effect("authenticates each release page until the requested channel is found"
   }),
 );
 
+it.effect("resolves the stable update from the configured GitHub release repository", () =>
+  Effect.gen(function* () {
+    const httpClient = HttpClient.make((request) => {
+      assert.equal(request.url, "https://api.github.com/repos/example/t3code/releases/latest");
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          Response.json({ tag_name: "v1.2.3-custom.20270101.1", draft: false }),
+        ),
+      );
+    });
+    const version = yield* resolveNewestVersion("stable").pipe(
+      Effect.provideService(HostProcess.Environment, {
+        T3CODE_RELEASE_BASE_URL: "https://github.com/example/t3code/releases/download",
+      }),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+    );
+    assert.equal(version, "1.2.3-custom.20270101.1");
+  }),
+);
+
 it.effect("reads the newest version from the update feed file a mirror publishes", () =>
   Effect.gen(function* () {
     const requested: string[] = [];

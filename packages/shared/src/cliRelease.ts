@@ -138,8 +138,12 @@ export function acceptsTrackSwitchRelease(
 }
 
 /** Page until the channel matches; nightlies can push preview/stable releases past the first page. */
-export function cliReleaseIndexPageUrl(page: number, pageSize = 100): string {
-  return `https://api.github.com/repos/${CLI_RELEASE_REPOSITORY}/releases?per_page=${pageSize}&page=${page}`;
+export function cliReleaseIndexPageUrl(
+  page: number,
+  pageSize = 100,
+  repository = CLI_RELEASE_REPOSITORY,
+): string {
+  return `https://api.github.com/repos/${repository}/releases?per_page=${pageSize}&page=${page}`;
 }
 
 /** Draft assets are not publicly downloadable; include them only when authenticated. */

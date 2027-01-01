@@ -62,13 +62,12 @@ export class CliUpdateError extends Schema.TaggedError<CliUpdateError>()("CliUpd
   }
 }
 
-const ReleaseIndex = Schema.Array(
-  Schema.Struct({
-    tag_name: Schema.String,
-    draft: Schema.optional(Schema.Boolean),
-  }),
-);
-const decodeReleaseIndex = Schema.decodeUnknownEffect(Schema.fromJsonString(ReleaseIndex));
+const Release = Schema.Struct({
+  tag_name: Schema.String,
+  draft: Schema.optional(Schema.Boolean),
+});
+const decodeReleaseIndex = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Array(Release)));
+const decodeLatestRelease = Schema.decodeUnknownEffect(Schema.fromJsonString(Release));
 
 const RELEASE_INDEX_TIMEOUT = Duration.seconds(30);
 const RELEASE_INDEX_MAX_PAGES = 10;
@@ -110,11 +109,20 @@ export const resolveNewestVersion = Effect.fn("cli.update.resolve_newest")(funct
   const httpClient = yield* HttpClient.HttpClient;
   const environment = yield* HostProcess.Environment;
   const githubToken = resolveGithubToken(explicitGithubToken, environment);
+  const repository = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/releases\/download\/?$/i.exec(
+    environment[CLI_RELEASE_BASE_URL_ENV]?.trim() ?? "",
+  )?.[1];
+  // Custom stable feeds deliberately mark only a complete paired release as latest.
+  const useLatestRelease = repository !== undefined && channel === "stable";
   // GitHub includes every asset and release note. Try a short first page for frequent
   // background checks, then restart at page one at full size to avoid skipping releases.
   const recentCount = channel === "nightly" ? 5 : 20;
   for (let page = channel === "preview" ? 1 : 0; page <= RELEASE_INDEX_MAX_PAGES; page += 1) {
-    const url = page === 0 ? cliReleaseIndexPageUrl(1, recentCount) : cliReleaseIndexPageUrl(page);
+    const url = useLatestRelease
+      ? `https://api.github.com/repos/${repository}/releases/latest`
+      : page === 0
+        ? cliReleaseIndexPageUrl(1, recentCount, repository)
+        : cliReleaseIndexPageUrl(page, 100, repository);
     const request = HttpClientRequest.get(url).pipe(
       HttpClientRequest.setHeader("Accept", "application/vnd.github+json"),
     );
@@ -144,7 +152,10 @@ export const resolveNewestVersion = Effect.fn("cli.update.resolve_newest")(funct
         orElse: () => Effect.fail(new CliUpdateError({ reason: "Timed out listing t3 releases." })),
       }),
     );
-    const releases = yield* decodeReleaseIndex(body).pipe(
+    const releases = yield* (useLatestRelease
+      ? decodeLatestRelease(body).pipe(Effect.map((release) => [release]))
+      : decodeReleaseIndex(body)
+    ).pipe(
       Effect.mapError(
         (cause) =>
           new CliUpdateError({ reason: "The t3 release index had an unexpected shape.", cause }),
@@ -154,7 +165,7 @@ export const resolveNewestVersion = Effect.fn("cli.update.resolve_newest")(funct
       includeDrafts: channel === "preview" && githubToken !== undefined,
     });
     if (version !== undefined) return version;
-    if (releases.length === 0) break;
+    if (useLatestRelease || releases.length === 0) break;
   }
   if (channel === "preview") {
     const command = retryCommand ?? buildAuthenticatedUpdateCommand({ channel: "preview" });

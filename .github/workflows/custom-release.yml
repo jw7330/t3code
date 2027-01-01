@@ -37,6 +37,11 @@ on:
         required: false
         default: false
         type: boolean
+      require_paired_release:
+        description: "Require a complete Windows x64 and Linux x64 server update release"
+        required: false
+        default: false
+        type: boolean
   workflow_dispatch:
     inputs:
       ref:
@@ -72,7 +77,7 @@ on:
         type: boolean
 
 concurrency:
-  group: custom-desktop-release-${{ github.ref }}
+  group: custom-desktop-release-${{ github.repository }}
   cancel-in-progress: false
 
 permissions:
@@ -129,7 +134,7 @@ jobs:
             else
               base_version="$(jq -r '.version' apps/desktop/package.json)"
               build_date="$(date -u +%Y%m%d)"
-              version="${base_version}-custom.${build_date}.${GITHUB_RUN_NUMBER}"
+              version="${base_version}-custom.${build_date}.${GITHUB_RUN_ID}"
             fi
             tag="v${version}"
             should_release="${INPUT_CREATE_RELEASE:-false}"
@@ -187,6 +192,11 @@ jobs:
 
       - name: Align package versions
         run: node scripts/update-release-package-versions.ts "${{ steps.meta.outputs.version }}"
+
+      - name: Test release discovery
+        if: inputs.require_paired_release
+        working-directory: apps/server
+        run: vp test run src/cli/update.test.ts -t 'resolves the stable update|authenticates each release page'
 
       - name: Build JS bundle
         run: vp run build:desktop:bundle
@@ -418,7 +428,7 @@ jobs:
   publish_release:
     name: Publish GitHub Release
     needs: [prepare, build_desktop]
-    if: ${{ !failure() && !cancelled() && needs.prepare.outputs.should_release == 'true' }}
+    if: ${{ !failure() && !cancelled() && needs.prepare.outputs.should_release == 'true' && (inputs.require_paired_release != true || needs.build_desktop.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -440,24 +450,72 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
           SERVER_ONLY: ${{ inputs.platforms == 'linux-server-x64' }}
+          PAIRED_RELEASE: ${{ inputs.require_paired_release == true }}
         run: |
           set -euo pipefail
           (
             cd release-assets
             sha256sum "t3-$VERSION-linux-x64.tar.gz" > SHA256SUMS
             sha256sum -c SHA256SUMS
+            if [[ -f latest.yml ]]; then
+              installer="T3-Code-$VERSION-x64.exe"
+              if [[ ! -s "$installer" || ! -s "$installer.blockmap" ]]; then
+                echo '::error::Windows update installer or blockmap is missing.'
+                exit 1
+              fi
+              manifest="$(tr -d '\r' < latest.yml)"
+              grep -Fx "version: $VERSION" <<<"$manifest"
+              grep -Fx "path: $installer" <<<"$manifest"
+              sha512="$(openssl dgst -sha512 -binary "$installer" | openssl base64 -A)"
+              if ! grep -Fxq "sha512: $sha512" <<<"$manifest"; then
+                echo '::error::Windows update installer does not match latest.yml.'
+                exit 1
+              fi
+            elif [[ "$PAIRED_RELEASE" == "true" ]]; then
+              echo '::error::A paired update release must contain Windows latest.yml.'
+              exit 1
+            fi
           )
           ls -lh release-assets
 
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            if [[ "$SERVER_ONLY" == "true" ]]; then
-              release_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq '.sha')"
-              if [[ "$release_sha" != "$TARGET_SHA" ]]; then
-                echo "::error::Server backfill source does not match the existing release tag."
+          if [[ "$PAIRED_RELEASE" == "true" ]]; then
+            latest_tag="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 100 --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName')"
+            if [[ -n "$latest_tag" && "$latest_tag" != "$TAG" ]]; then
+              latest_version="${latest_tag#v}"
+              if [[ "$latest_version" == "${VERSION%%-*}" || "$(printf '%s\n' "$latest_version" "$VERSION" | sort -V | tail -n1)" != "$VERSION" ]]; then
+                echo "::error::Refusing to replace the newer latest release $latest_tag with $TAG."
                 exit 1
               fi
             fi
+          fi
+
+          if existing="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,targetCommitish,assets 2>/dev/null)"; then
+            is_draft="$(jq -r '.isDraft' <<<"$existing")"
+            if [[ "$SERVER_ONLY" == "true" || "$PAIRED_RELEASE" == "true" ]]; then
+              if [[ "$is_draft" == "true" && "$PAIRED_RELEASE" == "true" ]]; then
+                release_sha="$(jq -r '.targetCommitish' <<<"$existing")"
+              else
+                release_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq '.sha')"
+              fi
+              if [[ "$release_sha" != "$TARGET_SHA" ]]; then
+                echo "::error::Build source does not match the existing release tag."
+                exit 1
+              fi
+            fi
+            if [[ "$PAIRED_RELEASE" == "true" && "$is_draft" == "false" ]]; then
+              for asset in latest.yml "T3-Code-$VERSION-x64.exe" "T3-Code-$VERSION-x64.exe.blockmap" "t3-$VERSION-linux-x64.tar.gz" SHA256SUMS; do
+                if ! jq -e --arg asset "$asset" '[.assets[].name] | index($asset) != null' <<<"$existing" >/dev/null; then
+                  echo "::error::Existing published paired release is missing $asset."
+                  exit 1
+                fi
+              done
+              echo 'Paired release is already published.'
+              exit 0
+            fi
             gh release upload "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+            if [[ "$PAIRED_RELEASE" == "true" && "$is_draft" == "true" ]]; then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+            fi
           else
             args=(
               release create "$TAG"
@@ -469,6 +527,10 @@ jobs:
             )
             if [[ "$IS_PRERELEASE" == "true" ]]; then
               args+=(--prerelease)
+            elif [[ "$PAIRED_RELEASE" == "true" ]]; then
+              args+=(--latest)
+            elif [[ ! -f release-assets/latest.yml ]]; then
+              args+=(--latest=false)
             fi
             gh "${args[@]}"
           fi

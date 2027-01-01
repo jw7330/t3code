@@ -1,9 +1,7 @@
 name: Sync Upstream & Package
 
-# Periodically merges upstream pingdotgg/t3code (main) into this fork and,
-# whenever new upstream commits arrive, automatically triggers Custom Desktop
-# Release to build and publish updated installers.
-
+# Personal fork: check the upstream stable release once daily and publish a
+# single version for Windows x64 and the Linux x64 headless server.
 on:
   schedule:
     # Daily at 22:17 UTC (06:17 Beijing time).
@@ -11,105 +9,218 @@ on:
   workflow_dispatch:
     inputs:
       force_build:
-        description: "Package even if upstream has no new commits"
+        description: "Rebuild even when the stable tag already has a complete fork release"
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: "Check and preview the stable merge without pushing or packaging"
         required: false
         default: false
         type: boolean
       platforms:
-        description: "Target platforms to package"
+        description: "Build targets (Windows x64 includes the Debian server)"
         required: false
-        default: all
+        default: win-x64
         type: choice
         options:
-          - all
           - win-x64
-          - mac-arm64
-          - linux-x64
+          - all
 
 concurrency:
-  group: sync-upstream
+  group: sync-upstream-stable-${{ github.repository }}
   cancel-in-progress: false
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   sync:
-    name: Sync from upstream (pingdotgg/t3code)
+    name: Check and sync upstream stable
+    if: github.repository == 'jw7330/t3code' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
-      updated: ${{ steps.merge.outputs.updated }}
       sha: ${{ steps.merge.outputs.sha }}
+      version: ${{ steps.plan.outputs.version }}
+      build_label: ${{ steps.plan.outputs.build_label }}
+      should_package: ${{ steps.plan.outputs.should_package }}
     steps:
       - name: Checkout fork main
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: main
           fetch-depth: 0
-          token: ${{ secrets.SYNC_UPSTREAM_TOKEN || github.token }}
           sparse-checkout: |
             /*
             !/.repos/
           sparse-checkout-cone-mode: false
 
-      - name: Fetch and merge upstream/main
+      - name: Resolve upstream stable tag and latest fork release
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_URL: https://github.com/pingdotgg/t3code.git
+        run: |
+          set -euo pipefail
+          upstream_release="$(gh api repos/pingdotgg/t3code/releases/latest || curl -fsSL --retry 2 --max-time 30 https://api.github.com/repos/pingdotgg/t3code/releases/latest)"
+          upstream_tag="$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name' <<<"$upstream_release")"
+          if [[ ! "$upstream_tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::Unexpected upstream stable release tag: $upstream_tag"
+            exit 1
+          fi
+          upstream_version="${BASH_REMATCH[1]}"
+          git fetch --no-tags "$UPSTREAM_URL" "refs/tags/$upstream_tag"
+          upstream_sha="$(git rev-parse 'FETCH_HEAD^{commit}')"
+
+          published="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 100 --json tagName,isLatest)"
+          latest_tag="$(jq -r '.[] | select(.isLatest) | .tagName' <<<"$published")"
+          if [[ -z "$latest_tag" && "$(jq 'length' <<<"$published")" != 0 ]]; then
+            echo "::error::Published fork releases exist but none is marked latest."
+            exit 1
+          fi
+
+          already_published=false
+          skip_downgrade=false
+          if [[ -n "$latest_tag" ]]; then
+            if [[ ! "$latest_tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Unexpected latest fork release tag: $latest_tag"
+              exit 1
+            fi
+            latest_base="${BASH_REMATCH[1]}"
+            latest_version="${latest_tag#v}"
+            if [[ "$latest_base" != "$upstream_version" && "$(printf '%s\n' "$upstream_version" "$latest_base" | sort -V | tail -n1)" == "$latest_base" ]]; then
+              skip_downgrade=true
+              echo "::notice::Fork release $latest_tag is ahead of upstream stable $upstream_tag."
+            elif [[ "$latest_base" == "$upstream_version" ]]; then
+              assets="$(gh release view "$latest_tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name]')"
+              complete=true
+              for asset in latest.yml "T3-Code-$latest_version-x64.exe" "T3-Code-$latest_version-x64.exe.blockmap" "t3-$latest_version-linux-x64.tar.gz" SHA256SUMS; do
+                if ! jq -e --arg asset "$asset" 'index($asset) != null' <<<"$assets" >/dev/null; then
+                  complete=false
+                  echo "Latest release is missing $asset."
+                fi
+              done
+              if ! published_sha="$(git rev-parse --verify "refs/tags/$latest_tag^{commit}" 2>/dev/null)"; then
+                git fetch --no-tags origin "refs/tags/$latest_tag"
+                published_sha="$(git rev-parse 'FETCH_HEAD^{commit}')"
+              fi
+              if [[ "$complete" == true ]] && git merge-base --is-ancestor "$upstream_sha" "$published_sha"; then
+                already_published=true
+              fi
+            fi
+          fi
+
+          {
+            echo "upstream_tag=$upstream_tag"
+            echo "upstream_version=$upstream_version"
+            echo "upstream_sha=$upstream_sha"
+            echo "already_published=$already_published"
+            echo "skip_downgrade=$skip_downgrade"
+          } >> "$GITHUB_OUTPUT"
+          echo "Upstream stable: $upstream_tag ($upstream_sha); latest fork: ${latest_tag:-none}; already published: $already_published"
+
+      - name: Merge stable tag while preserving fork workflows
         id: merge
         shell: bash
         env:
-          HAS_WORKFLOW_TOKEN: ${{ secrets.SYNC_UPSTREAM_TOKEN != '' }}
-          UPSTREAM_URL: https://github.com/pingdotgg/t3code.git
-          UPSTREAM_BRANCH: main
+          UPSTREAM_TAG: ${{ steps.release.outputs.upstream_tag }}
+          UPSTREAM_SHA: ${{ steps.release.outputs.upstream_sha }}
+          SKIP_DOWNGRADE: ${{ steps.release.outputs.skip_downgrade }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
         run: |
           set -euo pipefail
-
-          git remote add upstream "$UPSTREAM_URL"
-          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
-
-          if git merge-base --is-ancestor "upstream/$UPSTREAM_BRANCH" HEAD; then
-            echo "Already up to date with upstream/$UPSTREAM_BRANCH."
-            echo "updated=false" >> "$GITHUB_OUTPUT"
+          if [[ "$SKIP_DOWNGRADE" == true ]] || git merge-base --is-ancestor "$UPSTREAM_SHA" HEAD; then
+            echo "No source merge needed."
             echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          upstream_sha="$(git rev-parse --short "upstream/$UPSTREAM_BRANCH")"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ! git merge --no-commit --no-ff "$UPSTREAM_SHA"; then
+            if ! git rev-parse --verify --quiet MERGE_HEAD >/dev/null; then
+              echo '::error::Failed to start upstream merge.'
+              exit 1
+            fi
+          fi
 
-          if ! git merge --no-commit --no-ff "upstream/$UPSTREAM_BRANCH"; then
-            echo "::error::Merge conflict while syncing upstream/$UPSTREAM_BRANCH ($upstream_sha). Resolve locally and push to main."
-            echo "Conflicting files:"
-            git diff --name-only --diff-filter=U || true
-            git merge --abort || true
+          # Preserve the fork's workflow definitions even when upstream edits or adds them.
+          git restore --source=HEAD --staged --worktree -- .github/workflows
+          conflicts="$(git diff --name-only --diff-filter=U)"
+          if [[ -n "$conflicts" ]]; then
+            printf '::error::Source merge conflict for %s\n%s\n' "$UPSTREAM_TAG" "$conflicts"
+            git merge --abort
             exit 1
           fi
+          if ! git diff --cached --quiet -- .github/workflows; then
+            echo '::error::Upstream merge unexpectedly changes fork workflows.'
+            git merge --abort
+            exit 1
+          fi
+          git commit -m "chore: sync upstream stable $UPSTREAM_TAG (${UPSTREAM_SHA:0:12})"
+          if [[ "$DRY_RUN" != true ]]; then
+            git push origin HEAD:main
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-          # Default GITHUB_TOKEN cannot push changes under .github/workflows/.
-          # Keep the fork's existing workflows unless SYNC_UPSTREAM_TOKEN (PAT
-          # with `workflow` scope) is configured.
-          if [[ "$HAS_WORKFLOW_TOKEN" != "true" ]] && ! git diff --cached --quiet -- .github/workflows; then
-            echo "Preserving fork .github/workflows/ (set SYNC_UPSTREAM_TOKEN secret to also sync upstream workflows)."
-            git rm -rf --ignore-unmatch .github/workflows >/dev/null
-            git checkout HEAD -- .github/workflows
+      - name: Plan paired release and bound repeated failures
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ steps.release.outputs.upstream_tag }}
+          UPSTREAM_VERSION: ${{ steps.release.outputs.upstream_version }}
+          SOURCE_SHA: ${{ steps.merge.outputs.sha }}
+          ALREADY_PUBLISHED: ${{ steps.release.outputs.already_published }}
+          SKIP_DOWNGRADE: ${{ steps.release.outputs.skip_downgrade }}
+          FORCE_BUILD: ${{ inputs.force_build == true }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          set -euo pipefail
+          label="$UPSTREAM_TAG @ ${SOURCE_SHA:0:12}"
+          version="$UPSTREAM_VERSION-custom.$(date -u +%Y%m%d).$GITHUB_RUN_ID"
+          should_package=true
+          if [[ "$DRY_RUN" == true || "$SKIP_DOWNGRADE" == true ]] || [[ "$ALREADY_PUBLISHED" == true && "$FORCE_BUILD" != true ]]; then
+            should_package=false
+          elif [[ "$FORCE_BUILD" != true ]]; then
+            # A failed sync can push source before packaging fails. Retry that release,
+            # but stop after two failed/cancelled attempts at the same source and tag.
+            attempts=0
+            for status in failure cancelled; do
+              run_ids="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow sync-upstream.yml --status "$status" --limit 10 --json databaseId --jq '.[].databaseId')"
+              while IFS= read -r run_id; do
+                [[ -z "$run_id" ]] && continue
+                names="$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json jobs --jq '.jobs[].name')"
+                if grep -Fq "Build & Publish Stable $label /" <<<"$names"; then
+                  attempts=$((attempts + 1))
+                fi
+              done <<<"$run_ids"
+            done
+            if (( attempts >= 2 )); then
+              echo "::warning::Two unsuccessful attempts for $label. Use force_build after fixing the failure."
+              should_package=false
+            fi
           fi
 
-          git commit -m "chore: sync upstream pingdotgg/t3code@${upstream_sha}"
-          git push origin HEAD:main
-
-          new_sha="$(git rev-parse HEAD)"
-          echo "Synced upstream/$UPSTREAM_BRANCH ($upstream_sha) -> $new_sha"
-          echo "updated=true" >> "$GITHUB_OUTPUT"
-          echo "sha=$new_sha" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$version"
+            echo "build_label=$label"
+            echo "should_package=$should_package"
+          } >> "$GITHUB_OUTPUT"
+          echo "Stable release plan: $label, version=$version, package=$should_package"
 
   package:
-    name: Build & Publish Desktop Release
+    name: Build & Publish Stable ${{ needs.sync.outputs.build_label }}
     needs: [sync]
-    if: ${{ !failure() && !cancelled() && (needs.sync.outputs.updated == 'true' || inputs.force_build == true) }}
+    if: needs.sync.outputs.should_package == 'true'
     uses: ./.github/workflows/custom-release.yml
-    secrets: inherit
     with:
       ref: ${{ needs.sync.outputs.sha }}
-      platforms: ${{ inputs.platforms || 'all' }}
+      version: ${{ needs.sync.outputs.version }}
+      platforms: ${{ inputs.platforms || 'win-x64' }}
       create_release: true
       prerelease: false
+      require_paired_release: true
