@@ -439,6 +439,7 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          SERVER_ONLY: ${{ inputs.platforms == 'linux-server-x64' }}
         run: |
           set -euo pipefail
           (
@@ -449,6 +450,13 @@ jobs:
           ls -lh release-assets
 
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [[ "$SERVER_ONLY" == "true" ]]; then
+              release_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq '.sha')"
+              if [[ "$release_sha" != "$TARGET_SHA" ]]; then
+                echo "::error::Server backfill source does not match the existing release tag."
+                exit 1
+              fi
+            fi
             gh release upload "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
           else
             args=(
