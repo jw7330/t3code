@@ -1,8 +1,8 @@
 name: Custom Desktop Release
 
-# Standalone desktop packaging workflow for personal forks and customized builds.
-# Uses standard GitHub-hosted runners and produces unsigned installers for
-# Windows (x64 NSIS), macOS Apple Silicon (arm64 DMG), and Linux (x64 AppImage).
+# Standalone desktop and Linux server packaging for personal forks and customized builds.
+# Uses standard GitHub-hosted runners and produces unsigned desktop installers
+# and the Linux x64 CLI archive used by server self-updates.
 # Upstream release.yml is gated on github.repository == 'pingdotgg/t3code' and
 # is left untouched to avoid merge conflicts when syncing upstream.
 
@@ -23,7 +23,7 @@ on:
         default: ""
         type: string
       platforms:
-        description: "Target platforms to package (all, win-x64, mac-arm64, linux-x64)"
+        description: "Target platforms to package (all, win-x64, mac-arm64, linux-x64, linux-server-x64)"
         required: false
         default: all
         type: string
@@ -39,6 +39,11 @@ on:
         type: boolean
   workflow_dispatch:
     inputs:
+      ref:
+        description: "Source ref or SHA to build (defaults to triggering commit)"
+        required: false
+        default: ""
+        type: string
       version:
         description: "Build version (e.g. 0.1.14 or 0.1.14-custom.1). Leave empty to auto-generate."
         required: false
@@ -54,6 +59,7 @@ on:
           - win-x64
           - mac-arm64
           - linux-x64
+          - linux-server-x64
       create_release:
         description: "Publish installers to GitHub Releases (tag pushes always publish)"
         required: false
@@ -145,12 +151,22 @@ jobs:
             {"id":"mac-arm64","label":"macOS arm64","runner":"macos-26","platform":"mac","target":"dmg","arch":"arm64","rust_target":"aarch64-apple-darwin"},
             {"id":"linux-x64","label":"Linux x64","runner":"ubuntu-24.04","platform":"linux","target":"AppImage","arch":"x64","rust_target":"x86_64-unknown-linux-gnu"}
           ]'
+          server_target='{"id":"linux-server-x64","label":"Linux x64 server","runner":"ubuntu-24.04","platform":"linux","arch":"x64","rust_target":"x86_64-unknown-linux-gnu","server_only":true}'
 
           selected="${INPUT_PLATFORMS:-all}"
           if [[ "$selected" == "all" ]]; then
             matrix="$(jq -c '.' <<<"$all_targets")"
+          elif [[ "$selected" == "linux-server-x64" ]]; then
+            matrix="$(jq -c '[.]' <<<"$server_target")"
           else
             matrix="$(jq -c --arg id "$selected" '[.[] | select(.id == $id)]' <<<"$all_targets")"
+          fi
+          if ! jq -e 'length > 0' <<<"$matrix" >/dev/null; then
+            echo "::error::Unknown platform: $selected"
+            exit 1
+          fi
+          if [[ "$should_release" == "true" ]] && ! jq -e 'any(.[]; .platform == "linux")' <<<"$matrix" >/dev/null; then
+            matrix="$(jq -c --argjson server "$server_target" '. + [$server]' <<<"$matrix")"
           fi
 
           {
@@ -303,7 +319,7 @@ jobs:
           key: custom-resource-monitor-${{ matrix.rust_target }}-${{ hashFiles('.cargo/config.toml', 'native/resource-monitor/Cargo.lock', 'native/resource-monitor/Cargo.toml', 'native/resource-monitor/build.rs', 'native/resource-monitor/src/**') }}
 
       - name: Cache Linux capture helpers
-        if: matrix.platform == 'linux'
+        if: matrix.platform == 'linux' && !matrix.server_only
         id: capture_helper_cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -313,7 +329,7 @@ jobs:
           key: custom-linux-capture-helpers-${{ matrix.rust_target }}-${{ hashFiles('native/kde-snap-shot/Cargo.lock', 'native/kde-snap-shot/Cargo.toml', 'native/kde-snap-shot/src/**', 'native/hyprland-snap-shot/Cargo.lock', 'native/hyprland-snap-shot/Cargo.toml', 'native/hyprland-snap-shot/src/**', 'native/hyprland-snap-shot/protocols/**') }}
 
       - name: Setup Rust
-        if: matrix.platform != 'win' && (steps.resource_monitor_cache.outputs.cache-hit != 'true' || (matrix.platform == 'linux' && steps.capture_helper_cache.outputs.cache-hit != 'true'))
+        if: matrix.platform != 'win' && (steps.resource_monitor_cache.outputs.cache-hit != 'true' || (matrix.platform == 'linux' && !matrix.server_only && steps.capture_helper_cache.outputs.cache-hit != 'true'))
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
@@ -324,14 +340,38 @@ jobs:
         shell: bash
         run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target "${{ matrix.rust_target }}"
 
-      - name: Install Linux desktop build libraries
+      - name: Build Linux CLI archive
         if: matrix.platform == 'linux'
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          command -v patchelf || { sudo apt-get update && sudo apt-get install -y patchelf; }
+          monitor_dir="$RUNNER_TEMP/cli-resource-monitor"
+          mkdir -p "$monitor_dir/linux-x64"
+          cp "native/resource-monitor/target/$RUST_TARGET/release/t3-resource-monitor" "$monitor_dir/linux-x64/"
+          node scripts/build-cli-archive.ts \
+            --platform linux --arch x64 --version "$VERSION" \
+            --resource-monitor-dir "$monitor_dir" --output-dir release-cli
+
+      - name: Smoke-test Linux CLI archive
+        if: matrix.platform == 'linux'
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: node scripts/smoke-cli-archive.ts --archive "release-cli/t3-$VERSION-linux-x64.tar.gz" --expect-version "$VERSION"
+
+      - name: Install Linux desktop build libraries
+        if: matrix.platform == 'linux' && !matrix.server_only
         shell: bash
         run: |
           sudo apt-get update
           sudo apt-get install -y libsecret-1-dev pkg-config libgtk-3-0t64 libnss3 libasound2t64 libgbm1 imagemagick
 
       - name: Build desktop installer
+        if: '!matrix.server_only'
         shell: bash
         env:
           T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
@@ -345,13 +385,13 @@ jobs:
             --skip-build \
             --verbose
 
-      - name: Collect installers and updater metadata
+      - name: Collect release artifacts
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p release-publish
           shopt -s nullglob
-          for pattern in "release/*.exe" "release/*.dmg" "release/*.AppImage" "release/*.zip" "release/*.deb" "release/*.blockmap" "release/*.yml"; do
+          for pattern in "release/*.exe" "release/*.dmg" "release/*.AppImage" "release/*.zip" "release/*.deb" "release/*.blockmap" "release/*.yml" "release-cli/t3-*-linux-x64.tar.gz"; do
             for file in $pattern; do
               [[ "$(basename "$file")" == "builder-debug.yml" ]] && continue
               cp "$file" release-publish/
@@ -377,7 +417,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Download built installers
+      - name: Download release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: t3code-*
@@ -394,6 +434,11 @@ jobs:
           IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
         run: |
           set -euo pipefail
+          (
+            cd release-assets
+            sha256sum "t3-$VERSION-linux-x64.tar.gz" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
           ls -lh release-assets
 
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
